@@ -1,0 +1,630 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include "i2c_lcd_git.h"
+#include <stdio.h>
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+I2C_HandleTypeDef hi2c1;
+
+TIM_HandleTypeDef htim1;
+
+/* USER CODE BEGIN PV */
+I2C_LCD_HandleTypeDef my_lcd; // Khai báo đối tượng LCD
+typedef enum { IDLE, START_DIR, MID_DIR, END_DIR } LaneState;
+
+typedef struct {
+    LaneState state;
+    GPIO_TypeDef* Port_A; uint16_t Pin_A;
+    GPIO_TypeDef* Port_B; uint16_t Pin_B;
+    uint8_t isEntry;
+    uint8_t isProcessing; 
+} TrafficLane;
+
+// Khởi tạo 2 làn xe dựa trên nhãn senA, senB, senC, senD bạn đã đặt
+TrafficLane laneIn  = {IDLE, senA_GPIO_Port, senA_Pin, senB_GPIO_Port, senB_Pin, 1, 0};
+TrafficLane laneOut = {IDLE, senC_GPIO_Port, senC_Pin, senD_GPIO_Port, senD_Pin, 0, 0};
+
+int car_count = 0;
+int max_cars = 10;      // Set mac dinh 10 xe de test
+uint8_t update_lcd = 1; // Cho bang 1 de in lan dau tien khi khoi dong
+#define NUT1_Pin GPIO_PIN_11
+#define NUT1_GPIO_Port GPIOB
+#define NUT2_Pin GPIO_PIN_10
+#define NUT2_GPIO_Port GPIOB
+#define NUT3_Pin GPIO_PIN_1
+#define NUT3_GPIO_Port GPIOB
+#define NUT4_Pin GPIO_PIN_0
+#define NUT4_GPIO_Port GPIOB
+
+// ================= THÊM MỚI: SERVO & BUZZER =================
+extern TIM_HandleTypeDef htim1; // Gọi bộ Timer 1 ra để dùng
+#define SERVO_OPEN  500         // Xung 0.5ms (Góc 0 độ - Bãi trống)
+#define SERVO_CLOSE 1500        // Xung 1.5ms (Góc 90 độ - Bãi đầy / Menu)
+
+typedef enum { NORMAL_MODE, MENU_MODE } SystemMode_t;
+SystemMode_t sys_mode = NORMAL_MODE;
+
+typedef enum { EDIT_TENS, EDIT_UNITS } MenuStep_t;
+MenuStep_t menu_step = EDIT_TENS;
+
+uint8_t tens_val = 0;
+uint8_t units_val = 0;
+
+uint32_t btn1_time = 0, btn2_time = 0, btn3_time = 0, btn4_time = 0;
+uint8_t btn1_last = 1, btn2_last = 1, btn3_last = 1, btn4_last = 1;
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_I2C1_Init(void);
+static void MX_TIM1_Init(void);
+/* USER CODE BEGIN PFP */
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+void ProcessLane(TrafficLane *lane) {
+    uint8_t sA = HAL_GPIO_ReadPin(lane->Port_A, lane->Pin_A);
+    uint8_t sB = HAL_GPIO_ReadPin(lane->Port_B, lane->Pin_B);
+
+    switch (lane->state) {
+        case IDLE:
+            if (sA == 0 && sB == 1) { lane->state = START_DIR; lane->isProcessing = 1; }
+            break;
+        case START_DIR:
+            if (sA == 0 && sB == 0) lane->state = MID_DIR;
+            if (sA == 1 && sB == 1) { lane->state = IDLE; lane->isProcessing = 0; }
+            break;
+        case MID_DIR:
+            if (sA == 1 && sB == 0) lane->state = END_DIR;
+            if (sA == 0 && sB == 1) lane->state = START_DIR;
+            break;
+        case END_DIR:
+            if (sA == 1 && sB == 1) {
+                if (lane->isEntry) {
+                    car_count++;
+                    HAL_GPIO_WritePin(led_in_GPIO_Port, led_in_Pin, GPIO_PIN_RESET); 
+                } else {
+                    if (car_count > 0) car_count--; // Dong nay chinh la de ngan so am do ban
+                    HAL_GPIO_WritePin(led_out_GPIO_Port, led_out_Pin, GPIO_PIN_SET); 
+                }
+                
+                update_lcd = 1; // Bat co de while(1) biet ma in ra LCD
+                
+                HAL_Delay(200);
+                HAL_GPIO_WritePin(led_in_GPIO_Port, led_in_Pin, GPIO_PIN_SET);   
+                HAL_GPIO_WritePin(led_out_GPIO_Port, led_out_Pin, GPIO_PIN_RESET); 
+                
+                lane->state = IDLE;
+                lane->isProcessing = 0;
+            }
+            if (sA == 0 && sB == 0) lane->state = MID_DIR;
+            break;
+    }
+}
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_I2C1_Init();
+  MX_TIM1_Init();
+  /* USER CODE BEGIN 2 */
+    // Cai dat thong so cho I2C LCD
+  my_lcd.hi2c = &hi2c1;
+  my_lcd.address = 0x4E; // Doi thanh 0x7E neu dung PCF8574AT
+  
+  lcd_init(&my_lcd);
+  lcd_clear(&my_lcd);
+  
+  // In cac khung chu co dinh (in 1 lan duy nhat)
+  lcd_gotoxy(&my_lcd, 0, 0);
+  lcd_puts(&my_lcd, "LUONG XE");
+  
+  lcd_gotoxy(&my_lcd, 0, 1);
+  lcd_puts(&my_lcd, "TOI DA");
+    // ================= THÊM MỚI: KHỞI ĐỘNG SERVO =================
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_OPEN); // Mặc định bãi trống -> Mở
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 500);  // Ép về 0 độ
+  HAL_Delay(1000);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 1500); // Ép về 90 độ
+  HAL_Delay(1000);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 500);  // Mở ra lại 0 độ
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+    uint32_t previous_millis = 0; // Bien luu thoi gian de nhay den
+  uint8_t is_full = 0;          // Co danh dau trang thai bai day
+    uint8_t menu_needs_update = 0; // Cờ báo hiệu cần vẽ lại màn hình Menu
+  while (1)
+  {
+        // ==========================================
+    // KHỐI 1: ĐỌC NÚT NHẤN & MENU
+    // ==========================================
+    uint8_t c_btn1 = HAL_GPIO_ReadPin(NUT1_GPIO_Port, NUT1_Pin);
+    uint8_t c_btn2 = HAL_GPIO_ReadPin(NUT2_GPIO_Port, NUT2_Pin);
+    uint8_t c_btn3 = HAL_GPIO_ReadPin(NUT3_GPIO_Port, NUT3_Pin);
+    uint8_t c_btn4 = HAL_GPIO_ReadPin(NUT4_GPIO_Port, NUT4_Pin);
+
+    // --- XỬ LÝ NÚT 1 (CHANGE) ---
+    if (c_btn1 == 0 && btn1_last == 1) {
+        if (HAL_GetTick() - btn1_time > 200) { 
+            btn1_time = HAL_GetTick(); 
+            
+            if (sys_mode == NORMAL_MODE) {
+                sys_mode = MENU_MODE;
+                menu_step = EDIT_TENS;
+                tens_val = max_cars / 10;
+                units_val = max_cars % 10;
+                
+                lcd_clear(&my_lcd);
+                lcd_gotoxy(&my_lcd, 0, 0); lcd_puts(&my_lcd, "MENU DOI SL XE");
+                menu_needs_update = 1; 
+                lcd_send_cmd(&my_lcd, 0x0F); 
+                
+                // [THÊM MỚI]: Vào Menu -> Lập tức ĐÓNG Barie an toàn
+                __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_CLOSE); 
+                
+            } else {
+                sys_mode = NORMAL_MODE;
+                lcd_send_cmd(&my_lcd, 0x0C); 
+                lcd_clear(&my_lcd);
+                lcd_gotoxy(&my_lcd, 0, 0); lcd_puts(&my_lcd, "LUONG XE");
+                lcd_gotoxy(&my_lcd, 0, 1); lcd_puts(&my_lcd, "TOI DA");
+                update_lcd = 1; 
+                
+                // [THÊM MỚI]: Thoát Menu (Hủy) -> Nếu bãi chưa đầy thì MỞ lại Barie
+                if (car_count < max_cars) {
+                    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_OPEN);
+                }
+            }
+        }
+    }
+    btn1_last = c_btn1;
+
+    // --- XỬ LÝ TRONG MENU ---
+    if (sys_mode == MENU_MODE) {
+        if (c_btn2 == 0 && btn2_last == 1) {
+            if (HAL_GetTick() - btn2_time > 200) {
+                btn2_time = HAL_GetTick();
+                if (menu_step == EDIT_TENS)  tens_val = (tens_val + 1) % 10;
+                if (menu_step == EDIT_UNITS) units_val = (units_val + 1) % 10;
+                menu_needs_update = 1; 
+            }
+        }
+        btn2_last = c_btn2;
+
+        if (c_btn3 == 0 && btn3_last == 1) {
+            if (HAL_GetTick() - btn3_time > 200) {
+                btn3_time = HAL_GetTick();
+                if (menu_step == EDIT_TENS)  tens_val = (tens_val == 0) ? 9 : tens_val - 1;
+                if (menu_step == EDIT_UNITS) units_val = (units_val == 0) ? 9 : units_val - 1;
+                menu_needs_update = 1; 
+            }
+        }
+        btn3_last = c_btn3;
+
+        if (c_btn4 == 0 && btn4_last == 1) {
+            if (HAL_GetTick() - btn4_time > 200) {
+                btn4_time = HAL_GetTick();
+                if (menu_step == EDIT_TENS) {
+                    menu_step = EDIT_UNITS; 
+                    menu_needs_update = 1;  
+                } else {
+                    max_cars = tens_val * 10 + units_val;
+                    sys_mode = NORMAL_MODE;
+                    lcd_send_cmd(&my_lcd, 0x0C); 
+                    lcd_clear(&my_lcd);
+                    lcd_gotoxy(&my_lcd, 0, 0); lcd_puts(&my_lcd, "LUONG XE");
+                    lcd_gotoxy(&my_lcd, 0, 1); lcd_puts(&my_lcd, "TOI DA");
+                    update_lcd = 1;
+                    
+                    // [THÊM MỚI]: Thoát Menu (Lưu) -> Nếu bãi chưa đầy thì MỞ lại Barie
+                    // (Nếu bãi đầy, hệ thống sẽ tự động giữ nguyên trạng thái ĐÓNG)
+                    if (car_count < max_cars) {
+                        __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_OPEN);
+                    }
+                }
+            }
+        }
+        btn4_last = c_btn4;
+
+        if (menu_needs_update) {
+            char buf[3];
+            sprintf(buf, "%d%d", tens_val, units_val);
+            lcd_gotoxy(&my_lcd, 0, 1);
+            lcd_puts(&my_lcd, buf);
+            if (menu_step == EDIT_TENS) lcd_gotoxy(&my_lcd, 0, 1);
+            else                        lcd_gotoxy(&my_lcd, 1, 1);
+            menu_needs_update = 0; 
+        }
+    }
+
+    // ==========================================
+    // KHỐI 2: CHẠY LOGIC LÀN XE 
+    // ==========================================
+    if (car_count >= max_cars) {
+        if (is_full == 0) {
+            HAL_GPIO_WritePin(led_in_GPIO_Port, led_in_Pin, GPIO_PIN_RESET);
+            HAL_GPIO_WritePin(led_out_GPIO_Port, led_out_Pin, GPIO_PIN_RESET);
+            
+            // [THÊM MỚI]: Bãi vừa đầy -> Tắt còi chờ nhịp, ĐÓNG Barie
+            HAL_GPIO_WritePin(BUZZER_GPIO_Port, BUZZER_Pin, GPIO_PIN_RESET);
+            __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_CLOSE); 
+            
+            is_full = 1;
+        }
+        laneIn.state = IDLE;
+        laneIn.isProcessing = 0;
+
+        if (HAL_GetTick() - previous_millis >= 300) {
+            previous_millis = HAL_GetTick();
+            HAL_GPIO_TogglePin(led_in_GPIO_Port, led_in_Pin);
+            HAL_GPIO_TogglePin(led_out_GPIO_Port, led_out_Pin);
+            
+            // [THÊM MỚI]: Còi nhấp nháy đồng bộ cùng 2 đèn LED
+            HAL_GPIO_TogglePin(BUZZER_GPIO_Port, BUZZER_Pin); 
+        }
+    } else {
+        if (is_full == 1) {
+            HAL_GPIO_WritePin(led_in_GPIO_Port, led_in_Pin, GPIO_PIN_SET);
+            HAL_GPIO_WritePin(led_out_GPIO_Port, led_out_Pin, GPIO_PIN_RESET);
+            
+            // [THÊM MỚI]: Hết đầy -> Tắt còi dứt khoát
+            HAL_GPIO_WritePin(BUZZER_GPIO_Port, BUZZER_Pin, GPIO_PIN_RESET); 
+            
+            // [THÊM MỚI]: Hết đầy -> MỞ Barie (Nhưng chỉ mở nếu đang không ở trong Menu)
+            if (sys_mode == NORMAL_MODE) {
+                __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_OPEN);
+            }
+            
+            is_full = 0;
+        }
+        if (laneIn.isProcessing) ProcessLane(&laneIn);
+    }
+
+    if (laneOut.isProcessing) ProcessLane(&laneOut);
+
+    // ==========================================
+    // KHỐI 3: CẬP NHẬT LCD NORMAL 
+    // ==========================================
+    if (sys_mode == NORMAL_MODE && update_lcd) {
+        char buf_count[4];
+        char buf_max[4];
+        sprintf(buf_count, "%3d", car_count);
+        sprintf(buf_max, "%3d", max_cars);
+        lcd_gotoxy(&my_lcd, 13, 0); lcd_puts(&my_lcd, buf_count);
+        lcd_gotoxy(&my_lcd, 13, 1); lcd_puts(&my_lcd, buf_max);
+        update_lcd = 0; 
+    }
+
+    // Chống dội chung cho Cảm biến
+    if (laneIn.isProcessing || laneOut.isProcessing) HAL_Delay(20);
+    else if (car_count < max_cars && sys_mode == NORMAL_MODE) HAL_Delay(50);
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+  }
+  /* USER CODE END 3 */
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.ClockSpeed = 100000;
+  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
+
+}
+
+/**
+  * @brief TIM1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM1_Init(void)
+{
+
+  /* USER CODE BEGIN TIM1_Init 0 */
+
+  /* USER CODE END TIM1_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+  TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
+
+  /* USER CODE BEGIN TIM1_Init 1 */
+
+  /* USER CODE END TIM1_Init 1 */
+  htim1.Instance = TIM1;
+  htim1.Init.Prescaler = 7;
+  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim1.Init.Period = 19999;
+  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim1.Init.RepetitionCounter = 0;
+  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
+  sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
+  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
+  sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
+  sBreakDeadTimeConfig.DeadTime = 0;
+  sBreakDeadTimeConfig.BreakState = TIM_BREAK_DISABLE;
+  sBreakDeadTimeConfig.BreakPolarity = TIM_BREAKPOLARITY_HIGH;
+  sBreakDeadTimeConfig.AutomaticOutput = TIM_AUTOMATICOUTPUT_DISABLE;
+  if (HAL_TIMEx_ConfigBreakDeadTime(&htim1, &sBreakDeadTimeConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM1_Init 2 */
+
+  /* USER CODE END TIM1_Init 2 */
+  HAL_TIM_MspPostInit(&htim1);
+
+}
+
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  /* USER CODE END MX_GPIO_Init_1 */
+
+  /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(led_in_GPIO_Port, led_in_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, led_out_Pin|BUZZER_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : led_in_Pin */
+  GPIO_InitStruct.Pin = led_in_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(led_in_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : senA_Pin senC_Pin */
+  GPIO_InitStruct.Pin = senA_Pin|senC_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : senB_Pin senD_Pin */
+  GPIO_InitStruct.Pin = senB_Pin|senD_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : led_out_Pin BUZZER_Pin */
+  GPIO_InitStruct.Pin = led_out_Pin|BUZZER_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PB0 PB1 PB10 PB11 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_10|GPIO_PIN_11;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI0_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+
+  HAL_NVIC_SetPriority(EXTI2_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(EXTI2_IRQn);
+
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+
+  /* USER CODE END MX_GPIO_Init_2 */
+}
+
+/* USER CODE BEGIN 4 */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
+    if (GPIO_Pin == senA_Pin) { // Làn vào có xe
+        laneIn.isProcessing = 1;
+    }
+    if (GPIO_Pin == senC_Pin) { // Làn ra có xe
+        laneOut.isProcessing = 1;
+    }
+}
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */
